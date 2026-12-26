@@ -1,0 +1,75 @@
+name: 台股資料更新
+on:
+  schedule:
+    - cron: "12 9 * * 1-5"
+  push:
+    branches: [main]
+    paths:
+      - ".github/runtime/market.pyz"
+      - ".github/workflows/tw-stock-data.yml"
+  workflow_dispatch:
+    inputs:
+      days:
+        description: "抓取交易日數"
+        default: "260"
+        required: false
+permissions:
+  contents: write
+concurrency:
+  group: tw-stock-data
+  cancel-in-progress: false
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 200
+    env:
+      TZ: Asia/Taipei
+      DAYS: ${{ github.event.inputs.days || '260' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/runtime
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: 測試發布程式
+        run: python .github/runtime/market.pyz --help
+      - name: 還原資料快取
+        if: github.repository == 'lintongtong/ai'
+        uses: actions/cache/restore@v4
+        with:
+          path: .twcache
+          key: twcache-${{ github.run_id }}
+          restore-keys: twcache-
+      - name: 抓取資料
+        if: github.repository == 'lintongtong/ai'
+        run: python .github/runtime/market.pyz --days "$DAYS" --out stocks.json --max-minutes 150
+      - name: 保存資料快取
+        if: always() && github.repository == 'lintongtong/ai'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: .twcache
+          key: twcache-${{ github.run_id }}
+      - name: 檢查並發布到 stock-data
+        if: success() && github.repository == 'lintongtong/ai'
+        env:
+          PUBLISH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PY'
+          import json, os
+          with open('stocks.json') as f:
+              data = json.load(f)
+          if data.get('demo') or not data.get('stocks') or len(data.get('dates',[])) < int(os.environ['DAYS']):
+              raise SystemExit('資料不完整，保留上一版')
+          PY
+          mkdir -p "$RUNNER_TEMP/data"
+          cp stocks.json "$RUNNER_TEMP/data/"
+          cd "$RUNNER_TEMP/data"
+          git init -q -b stock-data
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add stocks.json
+          git commit -q -m "台股資料 $(date +'%Y-%m-%d %H:%M')"
+          git push -f "https://x-access-token:${PUBLISH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" stock-data
